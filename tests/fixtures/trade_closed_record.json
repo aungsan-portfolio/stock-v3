@@ -1,0 +1,1 @@
+{"timestamp":"2026-11-23T19:31:13.287121+00:00","event_type":"TRADE_CLOSED","symbol":"BAC","side":"SELL","strategy":"CANDLESTICK","qty":82,"entry_price":48.35,"stop_price":48.22,"target_price":48.61,"exit_price":48.42,"pnl":5.74,"exit_reason":"MARKET_EXIT"}

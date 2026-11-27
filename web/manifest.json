@@ -1,0 +1,13 @@
+{
+  "name": "Stock Engine Pro V3",
+  "short_name": "SEP V3",
+  "description": "Read-only Command Center for the Stock Engine Pro V3 trading bots",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0b12",
+  "theme_color": "#0b0b12",
+  "icons": [
+    { "src": "/static/icon-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

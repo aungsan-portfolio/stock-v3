@@ -1,0 +1,1 @@
+{"run_id":"fixture0001","stage":"PREFLIGHT_8PM","timestamp":"2026-11-25T21:18:17.806460+07:00","decision":"GO","entry_allowed":true,"status":"GO","gates":[{"name":"Historical Data Freshness","category":"CRITICAL","passed":true,"status":"PASS","message":"ok","details":{}}],"critical_pass":5,"critical_fail":0}
