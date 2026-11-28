@@ -33,8 +33,8 @@ flowchart LR
     end
 
     subgraph Copilot["100% Read-Only Copilot & Observability"]
-        STATE["copilot_state.py + trade_grader.py<br/>(Dual A-F / E1-E3 Grading + Sample A/B Isolation)"]
-        WEB["FastAPI + SSE Dark-Mode 6-Tab PWA<br/>(web_api.py / web/)"]
+        STATE["copilot_state.py + trade_grader.py + chart_data.py<br/>(Dual A-F / E1-E3 Grading, OHLCV/Indicators, Sample A/B Isolation)"]
+        WEB["FastAPI + SSE Dark-Mode 7-Tab PWA<br/>(web_api.py / web/ + Multi-Chart Pro Terminal)"]
         TG["Telegram Copilot + Scheduler<br/>(Daily Recap, >2R Post-Mortem, Weekly Calibration)"]
         STATE --> WEB
         STATE --> TG
@@ -67,9 +67,22 @@ flowchart LR
   - Performance & risk: `Profit Factor >= 1.25` **and** `Max Drawdown <= 5.0%`
 - **Dual Grading (`trade_grader.py`)**: Independently grades **Plan Quality (`A–F`)** and **Execution Cleanliness (`E1–E3`)**, builds a `2×2 PLAN × EXEC` matrix, ranks **Top 3 Leaks in `$`**, generates automated `<= -2R` post-mortems, enforces `Base Rate` (`n < 30`) statistical caution labels, and strictly separates **Sample A (Operational)**, **Sample B (Counterfactual)**, and **Swing** lanes.
 
-### 4. Read-Only Command Center Web App & Telegram Copilot
-- **Zero-Build Dark-Mode 6-Tab PWA** (`web_api.py`, `web/`): `RADAR`, `CHECK`, `POSITIONS`, `COACH`, `JOURNAL`, and `STATS` with live 5-second Server-Sent Events (SSE), live `TODAY P&L` & slot pills, `Why?` factor chips, hand-drawn HTML5 Canvas equity & calibration charts, CSV journal export, bilingual `EN + MM` toggle, and optional passcode login.
+### 4. Read-Only Command Center Web App, Multi-Chart Terminal & Telegram Copilot
+- **Zero-Build Dark-Mode 7-Tab PWA** (`web_api.py`, `web/`): `RADAR`, `CHARTS`, `CHECK`, `POSITIONS`, `COACH`, `JOURNAL`, and `STATS` with live 5-second Server-Sent Events (SSE), live `TODAY P&L` & slot pills, `Why?` factor chips, hand-drawn HTML5 Canvas equity & calibration charts, CSV journal export, bilingual `EN + MM` toggle, and optional passcode login.
+- **Local US Equities Multi-Chart Pro Terminal (`#charts` — `chart_data.py`, `web/charts.js`)**:
+  - **Self-Hosted Zero-Subscription Engine**: Uses locally vendored Apache-2.0 **Lightweight Charts v4.2.3** (`web/vendor/lightweight-charts.standalone.production.js`, zero external CDN), supporting `1x1` up to `5x4 (20)` simultaneous charts, `⤢` Maximize/Restore, pagination, and local `localStorage` layout persistence.
+  - **1-Click `DAYTRADE | SWING | ALL` Mode Switch**:
+    - **`DAYTRADE` Mode**: Automatically loads `5m` candles, `EMA 9 + EMA 20 + VWAP + VOL`, the `DT (39)` watchlist, `Recent Daytrade Trades` preset, and Daytrade-only (`DT`) execution markers & live Entry/Stop/Target lines.
+    - **`SWING` Mode**: Automatically loads `1D` daily candles, `EMA 20 + SMA 50 + VOL` (`EMA 9`/`VWAP` auto-disabled), the `SW (29)` watchlist, `Recent Swing Trades` preset, and Swing-only (`SW`) graded trade overlays.
+    - **`ALL` Mode**: Displays all `43` auto-synced US Stocks & Macro trackers (`39` Daytrade + `29` Swing + `SOXX` + `^VIX`, zero crypto clutter) with both `DT` and `SW` overlays.
+  - **Read-Only Safety Invariant**: Verified via AST static guard in `tests/test_wave4_charts.py` — `chart_data.py` contains zero broker/order mutation calls and filters stale offline risk-store fallbacks so only verified live positions render as open chart levels.
 - **Telegram Copilot & Maintenance Scheduler** (`telegram_copilot.py`, `copilot_scheduler.py`): Auto-updating pinned status card, priority alert queue, read-only query commands (`/plan`, `/radar`, `/report`, `/check`, `/health`, `/help`), weekday post-close recaps, and Sunday weekly reviews + API contract checks.
+
+#### Multi-Chart Pro Terminal — `DAYTRADE` Mode (`5m` · `EMA 9 / EMA 20 / VWAP` · `DT`-Only Overlays)
+![Daytrade 5m Multi-Chart Terminal](docs/assets/charts_daytrade.png)
+
+#### Multi-Chart Pro Terminal — `SWING` Mode (`1D` · `EMA 20 / SMA 50` · `SW`-Only Overlays)
+![Swing 1D Multi-Chart Terminal](docs/assets/charts_swing.png)
 
 ---
 
@@ -155,7 +168,8 @@ python -X utf8 main.py grade-report --lang hybrid
 ├── preflight.py                         # Automated 8-gate GO / NO-GO pre-flight audit
 ├── trade_grader.py                      # Dual A-F / E1-E3 trade grader, 2x2 matrix, Top-3 leaks & post-mortems
 ├── copilot_state.py                     # Shared read-only state collector for Web UI & Telegram Copilot
-├── web_api.py & web/                    # Read-only FastAPI + SSE backend & zero-build Dark-Mode 6-Tab PWA
+├── chart_data.py                        # Read-only OHLCV, EMA/SMA/VWAP/RSI, US watchlist & engine-scoped overlay API
+├── web_api.py & web/                    # Read-only FastAPI + SSE backend & Dark-Mode 7-Tab PWA (incl. web/charts.js)
 ├── telegram_copilot.py                  # Read-only Telegram copilot & pinned dashboard
 ├── copilot_scheduler.py                 # Automated Daily Recap & Sunday Weekly Review + contract self-check
 ├── calibration.py / data_contracts.py   # Suggest-only confidence calibration & JSON schema contract fixtures
@@ -167,7 +181,7 @@ python -X utf8 main.py grade-report --lang hybrid
 ## Running Tests
 
 ```bash
-pytest --no-cov -p no:cacheprovider -q tests/test_sector_rotation_daytrade.py tests/test_sector_rotation_swing.py tests/test_wave1_preflight_and_grader.py tests/test_wave2_risk_and_contracts.py tests/test_wave3_telegram_copilot.py tests/test_wave4_web_and_hygiene.py tests/test_wave4_remaining_wiring.py
+python -m pytest --no-cov -p no:cacheprovider -q tests/test_sector_rotation_daytrade.py tests/test_sector_rotation_swing.py tests/test_wave1_preflight_and_grader.py tests/test_wave2_risk_and_contracts.py tests/test_wave3_telegram_copilot.py tests/test_wave4_charts.py tests/test_wave4_web_and_hygiene.py tests/test_wave4_remaining_wiring.py
 ```
 
 ---

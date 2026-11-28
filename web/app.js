@@ -96,13 +96,23 @@ function barChart(c, items) {
 function afterPaint(fn) { requestAnimationFrame(() => requestAnimationFrame(fn)); }
 
 /* ---------- tab plumbing ---------- */
-const loaders = { radar: loadRadar, check: loadCheck, positions: loadPositions, coach: loadCoach, journal: loadJournal, stats: loadStats };
+const loaders = {
+  radar: loadRadar,
+  charts: (silent) => (window.ChartsTerminal ? window.ChartsTerminal.load(silent) : Promise.resolve()),
+  check: loadCheck,
+  positions: loadPositions,
+  coach: loadCoach,
+  journal: loadJournal,
+  stats: loadStats,
+};
 function showTab(tab, silent) {
   state.tab = tab; history.replaceState(null, '', `#${tab}`);
+  document.body.classList.toggle('charts-wide', tab === 'charts');
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${tab}`));
   loaders[tab](silent);
 }
+window.showTab = showTab;
 const setLoading = (el) => { el.innerHTML = skeleton(); };
 
 /* ---------- RADAR ---------- */

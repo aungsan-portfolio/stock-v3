@@ -32,6 +32,7 @@
 
 <nav id="nav" aria-label="Tabs">
   <button data-tab="radar" class="active">RADAR</button>
+  <button data-tab="charts">CHARTS</button>
   <button data-tab="check">CHECK</button>
   <button data-tab="positions">POSITIONS</button>
   <button data-tab="coach">COACH</button>
@@ -41,6 +42,7 @@
 
 <main>
   <section id="tab-radar" class="tab active"></section>
+  <section id="tab-charts" class="tab"></section>
   <section id="tab-check" class="tab"></section>
   <section id="tab-positions" class="tab"></section>
   <section id="tab-coach" class="tab"></section>
@@ -57,6 +59,8 @@
     <div id="login-msg" class="small red" style="margin-top:8px"></div>
   </div>
 </div>
+<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<script src="/static/charts.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

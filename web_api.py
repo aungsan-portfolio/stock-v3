@@ -32,6 +32,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 import calibration
+import chart_data
 import copilot_state as cs
 import news_hygiene
 from trade_grader import _json_safe
@@ -214,6 +215,22 @@ async def radar():
 async def check(symbol: str = Query(..., min_length=1, max_length=12)):
     card = await asyncio.to_thread(cs.check_symbol, BASE_DIR, symbol)
     return _wrap({"card": card}, 200 if card.get("ok") else 400)
+
+
+@app.get("/api/watchlists")
+async def watchlists():
+    data = await asyncio.to_thread(chart_data.get_bot_watchlists, BASE_DIR)
+    return _wrap(data)
+
+
+@app.get("/api/candles")
+async def candles(
+    symbol: str = Query(..., min_length=1, max_length=12),
+    tf: str = Query("5m", min_length=2, max_length=4),
+    limit: int = Query(240, ge=30, le=600),
+):
+    data = await asyncio.to_thread(chart_data.get_candles, symbol, tf, limit, BASE_DIR)
+    return _wrap(data, 200 if data.get("ok") else 400)
 
 
 @app.get("/api/positions")
