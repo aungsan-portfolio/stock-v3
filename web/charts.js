@@ -1,19 +1,26 @@
 'use strict';
 /* Stock Engine Pro V3 - Local Multi-Chart Pro Terminal (READ-ONLY, US Stocks & Bot Watchlists).
  * Powered by local Apache-2.0 Lightweight Charts v4.2.3 (zero CDN, zero subscription, 100% local privacy).
+ *
+ * Hardened architecture:
+ *  - Page-level batch fetch via GET /api/candles/batch (fallback to GET /api/candles).
+ *  - Zero-flicker in-place setData()/setMarkers() silent auto-refresh (15s intraday / 120s daily).
+ *  - Non-overlapping marker rendering + hover/click Closed Trades Popover per tile.
+ *  - Crosshair OHLC readout, honest 1D VWAP disable, distinct non-candle TP/Stop/BOTH colors.
  */
 (function () {
   const STORAGE_KEY = 'sep_v3_charts_v1';
 
   const GRIDS = [
-    { id: '1x1', label: '1x1', cols: 1, count: 1, minH: 520 },
-    { id: '2x2', label: '2x2', cols: 2, count: 4, minH: 310 },
-    { id: '3x2', label: '3x2', cols: 3, count: 6, minH: 270 },
-    { id: '3x3', label: '3x3', cols: 3, count: 9, minH: 235 },
-    { id: '4x4', label: '4x4', cols: 4, count: 16, minH: 195 },
-    { id: '5x4', label: '5x4 (20)', cols: 5, count: 20, minH: 175 },
+    { id: '1x1', label: '1x1', cols: 1, count: 1, minH: 520, minViewportW: 0 },
+    { id: '2x2', label: '2x2', cols: 2, count: 4, minH: 315, minViewportW: 0 },
+    { id: '3x2', label: '3x2', cols: 3, count: 6, minH: 270, minViewportW: 900 },
+    { id: '3x3', label: '3x3', cols: 3, count: 9, minH: 240, minViewportW: 960 },
+    { id: '4x4', label: '4x4', cols: 4, count: 16, minH: 220, minViewportW: 1180 },
+    { id: '5x4', label: '5x4 (20)', cols: 5, count: 20, minH: 220, minViewportW: 1320 },
   ];
   const TFS = ['1m', '5m', '15m', '1h', '1D'];
+  const AUTO_MS_BY_TF = { '1m': 15000, '5m': 15000, '15m': 30000, '1h': 60000, '1D': 120000 };
 
   const DEFAULT_PREFS = {
     mode: 'daytrade', // 'all' | 'daytrade' | 'swing'
@@ -24,6 +31,7 @@
     customSymbols: null,
     sidebarOpen: true,
     wlFilter: 'DT',
+    autoRefresh: true,
     ind: { ema9: true, ema20: true, sma50: false, vwap: true, vol: true, bot: true },
   };
 
@@ -49,9 +57,11 @@
     activeTile: 0,
     maximizedSym: null,
     searchQ: '',
-    instances: [],      // [{ chart, ro, symbol }]
-    payloadCache: {},   // key `${sym}|${tf}` -> payload
+    tileMap: {},         // idx -> { symbol, tf, tile, wrap, chart, candleSeries, volSeries, lineSeries, priceLines, ro, ohlcEl, lastPayload }
+    payloadCache: {},    // key `${sym}|${tf}` -> { ts, data }
+    inflightBatch: null, // dedupe concurrent identical batch requests
     renderGen: 0,
+    autoTimer: null,
     initialized: false,
   };
 
@@ -64,13 +74,42 @@
   function gridSpec(id) {
     return GRIDS.find((g) => g.id === id) || GRIDS[1];
   }
+  function isChartsTabActive() {
+    const el = document.getElementById('tab-charts');
+    return !!(el && el.classList.contains('active'));
+  }
+
+  function stopAutoRefresh() {
+    if (cs.autoTimer) {
+      clearInterval(cs.autoTimer);
+      cs.autoTimer = null;
+    }
+  }
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    if (!cs.prefs.autoRefresh) return;
+    const ms = AUTO_MS_BY_TF[cs.prefs.tf] || 15000;
+    cs.autoTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isChartsTabActive()) return;
+      if (!Object.keys(cs.tileMap).length) return;
+      refreshVisibleInPlace();
+    }, ms);
+  }
+
+  function destroyTile(idx) {
+    const inst = cs.tileMap[idx];
+    if (!inst) return;
+    try { if (inst.ro) inst.ro.disconnect(); } catch (e) { /* ignore */ }
+    try { if (inst.chart) inst.chart.remove(); } catch (e) { /* ignore */ }
+    delete cs.tileMap[idx];
+  }
 
   function destroyCharts() {
-    cs.instances.forEach((inst) => {
-      try { if (inst.ro) inst.ro.disconnect(); } catch (e) { /* ignore */ }
-      try { if (inst.chart) inst.chart.remove(); } catch (e) { /* ignore */ }
-    });
-    cs.instances = [];
+    stopAutoRefresh();
+    Object.keys(cs.tileMap).forEach((k) => destroyTile(k));
+    cs.tileMap = {};
   }
 
   function getPresetSymbols() {
@@ -79,17 +118,20 @@
     return (hit && Array.isArray(hit.symbols) && hit.symbols.length) ? hit.symbols : ['SPY', 'QQQ', 'ETN', 'XLV'];
   }
 
+  function getActivePool() {
+    return (Array.isArray(cs.prefs.customSymbols) && cs.prefs.customSymbols.length)
+      ? cs.prefs.customSymbols
+      : getPresetSymbols();
+  }
+
   function getVisibleSymbols() {
     if (cs.maximizedSym) return [cs.maximizedSym];
     const spec = gridSpec(cs.prefs.grid);
-    const pool = Array.isArray(cs.prefs.customSymbols) && cs.prefs.customSymbols.length
-      ? cs.prefs.customSymbols
-      : getPresetSymbols();
+    const pool = getActivePool();
     const totalPages = Math.max(1, Math.ceil(pool.length / spec.count));
     if (cs.prefs.page >= totalPages) cs.prefs.page = 0;
     const start = cs.prefs.page * spec.count;
     const slice = pool.slice(start, start + spec.count);
-    // Fill remaining slots cleanly if pool < grid count on page 0
     if (slice.length < spec.count && cs.prefs.page === 0 && cs.wlData) {
       const fallback = (cs.wlData.daytrade_symbols || []).concat(cs.wlData.swing_symbols || []);
       for (const s of fallback) {
@@ -146,28 +188,210 @@
     if (!clean) return;
     if (cs.maximizedSym) {
       cs.maximizedSym = clean;
-      renderGrid();
+      renderGrid(false);
       renderWatchlistRows();
       return;
     }
-    const visible = getVisibleSymbols().slice();
-    const idx = Math.min(Math.max(0, cs.activeTile), Math.max(0, visible.length - 1));
-    visible[idx] = clean;
-    cs.prefs.customSymbols = visible;
-    cs.prefs.page = 0;
+    // Preserve full pool across pages so paging never breaks after customizing one tile
+    const spec = gridSpec(cs.prefs.grid);
+    const pool = getActivePool().slice();
+    const start = cs.prefs.page * spec.count;
+    const vis = getVisibleSymbols();
+    const localIdx = Math.min(Math.max(0, cs.activeTile), Math.max(0, vis.length - 1));
+    const globalIdx = start + localIdx;
+    while (pool.length <= globalIdx) {
+      pool.push(vis[pool.length - start] || clean);
+    }
+    pool[globalIdx] = clean;
+    cs.prefs.customSymbols = pool;
     savePrefs(cs.prefs);
-    renderGrid();
+    renderGrid(false);
     renderWatchlistRows();
   }
 
-  function mountSingleChart(container, payload, minH) {
+  // ------------------------------------------------------------------ Engine-Filtered Bot Overlays
+  function filterOverlayForMode(data) {
+    const m = cs.prefs.mode || 'all';
+    const levels = (data.bot_levels || []).filter((lv) => m === 'all' || lv.engine === m);
+    const markers = (data.bot_markers || []).filter((mk) => m === 'all' || !mk.engine || mk.engine === m);
+    const trades = (data.bot_trades || []).filter((tr) => m === 'all' || !tr.engine || tr.engine === m);
+    return { levels, markers, trades };
+  }
+
+  function buildCleanChartMarkers(rawMarkers) {
+    // Eliminate overlapping text walls (e.g. NVDA 6 SW closed):
+    // - If <= 1 marker: show compact `short_text` (`DT +$7.70`) on that marker.
+    // - If > 1 markers: collapse same-timestamp bars & keep arrows icon-only (`text: ''`)
+    //   except the single latest marker when it is not colliding on the exact same bar.
+    if (!rawMarkers || !rawMarkers.length) return [];
+    const seenBar = new Map();
+    rawMarkers.forEach((mk) => {
+      const k = String(mk.time);
+      seenBar.set(k, (seenBar.get(k) || 0) + 1);
+    });
+    const lastIdx = rawMarkers.length - 1;
+    const lastKey = String(rawMarkers[lastIdx].time);
+    const showLastLabel = rawMarkers.length === 1 || (rawMarkers.length <= 2 && seenBar.get(lastKey) === 1);
+    return rawMarkers.map((mk, idx) => ({
+      time: mk.time,
+      position: mk.position,
+      color: mk.color,
+      shape: mk.shape,
+      text: (idx === lastIdx && showLastLabel) ? (mk.short_text || mk.text || '') : '',
+    }));
+  }
+
+  function formatOhlcHtml(bar) {
+    if (!bar) return '';
+    const cls = bar.close >= bar.open ? 'green' : 'red';
+    return `<span class="muted">O</span> <b class="${cls}">${fmtNum(bar.open)}</b> `
+      + `<span class="muted">H</span> <b class="${cls}">${fmtNum(bar.high)}</b> `
+      + `<span class="muted">L</span> <b class="${cls}">${fmtNum(bar.low)}</b> `
+      + `<span class="muted">C</span> <b class="${cls}">${fmtNum(bar.close)}</b>`;
+  }
+
+  function buildClosedTradesPopoverHtml(trades, engineLabel) {
+    if (!trades || !trades.length) return '';
+    const rows = trades.slice(0, 10).map((t) => {
+      const win = Number(t.pnl || 0) >= 0;
+      const sign = win ? '+' : '-';
+      const dtLbl = t.et_date || String(t.ict_time || '').slice(0, 16);
+      const pxStr = (t.entry_price != null && t.exit_price != null)
+        ? `${fmtNum(t.entry_price)} &rarr; ${fmtNum(t.exit_price)}`
+        : '';
+      return `<tr>
+        <td class="muted">${escHtml(dtLbl)}</td>
+        <td><b>${escHtml(t.engine === 'swing' ? 'SW' : 'DT')}</b> ${escHtml(t.direction || '')}</td>
+        <td class="num">${pxStr}</td>
+        <td class="num ${win ? 'green' : 'red'}"><b>${sign}$${fmtNum(Math.abs(Number(t.pnl || 0)))}</b></td>
+        <td class="muted">P:${escHtml(t.plan_grade || '-')}/E:${escHtml(t.exec_grade || '-')}</td>
+      </tr>`;
+    }).join('');
+    return `<div class="ch-pop-hdr">
+        <span><b>${trades.length} ${escHtml(engineLabel)} closed</b> <span class="muted">(Plan / Exec Grade)</span></span>
+        <button class="ch-pop-close" title="Close">&times;</button>
+      </div>
+      <table class="ch-pop-tbl">
+        <thead><tr><th>Date</th><th>Side</th><th>Entry &rarr; Exit</th><th>P&amp;L</th><th>Grade</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }
+
+  function applyOverlaysToInstance(inst, data) {
+    // Clear existing price lines
+    (inst.priceLines || []).forEach((pl) => {
+      try { inst.candleSeries.removePriceLine(pl); } catch (e) { /* ignore */ }
+    });
+    inst.priceLines = [];
+
+    if (!cs.prefs.ind.bot) {
+      inst.candleSeries.setMarkers([]);
+      return;
+    }
+
+    const { levels, markers } = filterOverlayForMode(data);
+    // Distinct non-candle colors so price lines never blend into green/red wicks:
+    // ENTRY = Royal Blue (#6c8cff), TP = Cyan (#22d3ee), STOP/TRAIL = Amber-Orange (#fb923c)
+    levels.forEach((lv) => {
+      const prefix = lv.engine === 'swing' ? 'SW' : 'DT';
+      if (lv.entry) {
+        inst.priceLines.push(inst.candleSeries.createPriceLine({
+          price: Number(lv.entry), color: '#6c8cff', lineWidth: 1, lineStyle: 0,
+          axisLabelVisible: true, title: `${prefix} ENTRY`,
+        }));
+      }
+      const stopVal = lv.trail || lv.stop;
+      if (stopVal) {
+        inst.priceLines.push(inst.candleSeries.createPriceLine({
+          price: Number(stopVal), color: '#fb923c', lineWidth: 1, lineStyle: 2,
+          axisLabelVisible: true, title: `${prefix} ${lv.trail ? 'TRAIL' : 'STOP'}`,
+        }));
+      }
+      if (lv.tp) {
+        inst.priceLines.push(inst.candleSeries.createPriceLine({
+          price: Number(lv.tp), color: '#22d3ee', lineWidth: 1, lineStyle: 2,
+          axisLabelVisible: true, title: `${prefix} TP`,
+        }));
+      }
+    });
+
+    inst.candleSeries.setMarkers(buildCleanChartMarkers(markers));
+  }
+
+  function updateTileHeader(tile, data, idx) {
+    const sum = data.summary || {};
+    const chg = Number(sum.change_pct || 0);
+    const pxEl = tile.querySelector('.ch-px');
+    if (pxEl) {
+      pxEl.textContent = `$${fmtNum(sum.last)}`;
+      pxEl.classList.remove('muted');
+    }
+    const chgEl = tile.querySelector('.ch-chg');
+    if (chgEl) {
+      chgEl.textContent = `${chg >= 0 ? '+' : ''}${fmtNum(chg)}%`;
+      chgEl.className = `num ch-chg small ${chg >= 0 ? 'green' : 'red'}`;
+    }
+    const rsiEl = tile.querySelector('.ch-rsi');
+    if (rsiEl && sum.rsi14 !== null && sum.rsi14 !== undefined) {
+      rsiEl.textContent = `RSI ${fmtNum(sum.rsi14, 0)}`;
+      rsiEl.className = `ch-rsi small ${sum.rsi14 >= 70 ? 'red' : (sum.rsi14 <= 30 ? 'green' : 'muted')}`;
+    }
+    const secEl = tile.querySelector('.ch-sec');
+    if (secEl) secEl.textContent = data.sector || '';
+
+    const botPill = tile.querySelector('.ch-bot-pill');
+    const popEl = tile.querySelector('.ch-trade-popover');
+    if (!botPill) return;
+
+    const { levels, markers, trades } = filterOverlayForMode(data);
+    const mMode = cs.prefs.mode || 'all';
+    const engLbl = mMode === 'swing' ? 'SW' : (mMode === 'daytrade' ? 'DT' : 'bot');
+    const staleHtml = data.stale ? '<span class="badge WARN" title="Showing last cached candles">STALE</span> ' : '';
+
+    if (levels.length > 0) {
+      const lv = levels[0];
+      const upnl = lv.unrealized_pnl != null ? ` ${lv.unrealized_pnl >= 0 ? '+' : '-'}$${fmtNum(Math.abs(lv.unrealized_pnl))}` : '';
+      botPill.innerHTML = `${staleHtml}<span class="badge PASS">${escHtml(lv.engine === 'swing' ? 'SW' : 'DT')} OPEN${escHtml(upnl)}</span>`;
+      if (popEl) { popEl.innerHTML = ''; popEl.classList.remove('open'); }
+    } else if (markers.length > 0 || trades.length > 0) {
+      const listForPop = trades.length ? trades : markers;
+      const closedCnt = markers.length || trades.length;
+      botPill.innerHTML = `${staleHtml}<button type="button" class="ch-closed-badge" data-idx="${idx}" title="Click to inspect ${closedCnt} closed ${engLbl} trade(s)">${closedCnt} ${engLbl} closed</button>`;
+      if (popEl) {
+        popEl.innerHTML = buildClosedTradesPopoverHtml(listForPop, engLbl);
+        const closeBtn = popEl.querySelector('.ch-pop-close');
+        if (closeBtn) {
+          closeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            popEl.classList.remove('open');
+          });
+        }
+      }
+      const badgeBtn = botPill.querySelector('.ch-closed-badge');
+      if (badgeBtn && popEl) {
+        badgeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const wasOpen = popEl.classList.contains('open');
+          document.querySelectorAll('.ch-trade-popover.open').forEach((p) => p.classList.remove('open'));
+          if (!wasOpen) popEl.classList.add('open');
+        });
+      }
+    } else {
+      botPill.innerHTML = staleHtml;
+      if (popEl) { popEl.innerHTML = ''; popEl.classList.remove('open'); }
+    }
+  }
+
+  function mountSingleChart(idx, tile, container, payload, minH) {
     if (!window.LightweightCharts) {
       container.innerHTML = '<div class="err small">Chart engine not loaded. Reload page.</div>';
       return null;
     }
-    container.innerHTML = '';
+    container.innerHTML = '<div class="ch-ohlc-bar num"></div>';
+    const ohlcEl = container.querySelector('.ch-ohlc-bar');
     const w = Math.max(200, container.clientWidth || 320);
-    const h = Math.max(150, minH);
+    const h = Math.max(180, container.clientHeight || minH);
+
     const chart = window.LightweightCharts.createChart(container, {
       width: w,
       height: h,
@@ -188,7 +412,7 @@
       },
       rightPriceScale: {
         borderColor: '#252538',
-        scaleMargins: { top: 0.08, bottom: cs.prefs.ind.vol ? 0.22 : 0.08 },
+        scaleMargins: { top: 0.10, bottom: cs.prefs.ind.vol ? 0.22 : 0.08 },
       },
       timeScale: {
         borderColor: '#252538',
@@ -209,8 +433,9 @@
     });
     candleSeries.setData(payload.candles || []);
 
+    let volSeries = null;
     if (cs.prefs.ind.vol && (payload.volume || []).length) {
-      const volSeries = chart.addHistogramSeries({
+      volSeries = chart.addHistogramSeries({
         priceFormat: { type: 'volume' },
         priceScaleId: 'vol',
       });
@@ -221,7 +446,8 @@
     }
 
     const ind = payload.indicators || {};
-    const addLine = (data, color, width, style, title) => {
+    const lineSeries = {};
+    const addLine = (key, data, color, width, style) => {
       if (!data || !data.length) return;
       const s = chart.addLineSeries({
         color,
@@ -230,75 +456,181 @@
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
-        title,
+        title: '',
       });
       s.setData(data);
+      lineSeries[key] = s;
     };
 
-    if (cs.prefs.ind.ema9) addLine(ind.ema9, '#38bdf8', 1, 0, '');
-    if (cs.prefs.ind.ema20) addLine(ind.ema20, '#f59e0b', 1, 0, '');
-    if (cs.prefs.ind.sma50) addLine(ind.sma50, '#a855f7', 1, 0, '');
-    if (cs.prefs.ind.vwap && payload.is_intraday) addLine(ind.vwap, '#ec4899', 1, 2, '');
+    if (cs.prefs.ind.ema9) addLine('ema9', ind.ema9, '#38bdf8', 1, 0);
+    if (cs.prefs.ind.ema20) addLine('ema20', ind.ema20, '#f59e0b', 1, 0);
+    if (cs.prefs.ind.sma50) addLine('sma50', ind.sma50, '#a855f7', 1, 0);
+    if (cs.prefs.ind.vwap && payload.is_intraday) addLine('vwap', ind.vwap, '#ec4899', 1, 2);
 
-    // Exclusive Bot Overlay: Live Entry/Stop/TP/Trail lines + Trade Journal Replay Markers
-    // Scoped by active engine mode ('daytrade' | 'swing' | 'all') to preserve Option A segregation.
-    if (cs.prefs.ind.bot) {
-      const m = cs.prefs.mode || 'all';
-      const levels = (payload.bot_levels || []).filter((lv) => m === 'all' || lv.engine === m);
-      levels.forEach((lv) => {
-        const prefix = lv.engine === 'swing' ? 'SW' : 'DT';
-        if (lv.entry) {
-          candleSeries.createPriceLine({
-            price: Number(lv.entry), color: '#6c8cff', lineWidth: 1, lineStyle: 0,
-            axisLabelVisible: true, title: `${prefix} ENTRY`,
-          });
-        }
-        const stopVal = lv.trail || lv.stop;
-        if (stopVal) {
-          candleSeries.createPriceLine({
-            price: Number(stopVal), color: '#ff5c6c', lineWidth: 1, lineStyle: 2,
-            axisLabelVisible: true, title: `${prefix} ${lv.trail ? 'TRAIL' : 'STOP'}`,
-          });
-        }
-        if (lv.tp) {
-          candleSeries.createPriceLine({
-            price: Number(lv.tp), color: '#3fd97f', lineWidth: 1, lineStyle: 2,
-            axisLabelVisible: true, title: `${prefix} TP`,
-          });
-        }
-      });
-      const markers = (payload.bot_markers || []).filter((mk) => m === 'all' || !mk.engine || mk.engine === m);
-      if (markers.length) {
-        candleSeries.setMarkers(markers);
-      }
+    const inst = {
+      idx,
+      symbol: payload.symbol,
+      tf: payload.tf,
+      tile,
+      wrap: container,
+      chart,
+      candleSeries,
+      volSeries,
+      lineSeries,
+      priceLines: [],
+      ro: null,
+      ohlcEl,
+      lastPayload: payload,
+    };
+
+    applyOverlaysToInstance(inst, payload);
+
+    // Crosshair OHLC Legend
+    const candles = payload.candles || [];
+    if (ohlcEl && candles.length) {
+      ohlcEl.innerHTML = formatOhlcHtml(candles[candles.length - 1]);
     }
+    chart.subscribeCrosshairMove((param) => {
+      if (!inst.ohlcEl) return;
+      const latest = (inst.lastPayload && inst.lastPayload.candles) || [];
+      if (!param || !param.time || !param.seriesData) {
+        inst.ohlcEl.innerHTML = latest.length ? formatOhlcHtml(latest[latest.length - 1]) : '';
+        return;
+      }
+      const bar = param.seriesData.get(candleSeries);
+      if (bar && bar.open !== undefined) {
+        inst.ohlcEl.innerHTML = formatOhlcHtml(bar);
+      } else if (latest.length) {
+        inst.ohlcEl.innerHTML = formatOhlcHtml(latest[latest.length - 1]);
+      }
+    });
 
     chart.timeScale().fitContent();
 
-    let ro = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
+      inst.ro = new ResizeObserver(() => {
         const nw = container.clientWidth;
-        if (nw > 40) chart.applyOptions({ width: nw, height: h });
+        const nh = Math.max(180, container.clientHeight || minH);
+        if (nw > 40) chart.applyOptions({ width: nw, height: nh });
       });
-      ro.observe(container);
+      inst.ro.observe(container);
     }
-    return { chart, ro, symbol: payload.symbol };
+
+    return inst;
   }
 
-  async function fetchCandles(sym, tf, force) {
-    const key = `${sym}|${tf}`;
-    if (!force && cs.payloadCache[key] && (Date.now() - cs.payloadCache[key].ts) < 15000) {
-      return cs.payloadCache[key].data;
+  function updateInstanceInPlace(inst, data) {
+    inst.lastPayload = data;
+    inst.candleSeries.setData(data.candles || []);
+    if (inst.volSeries && (data.volume || []).length) {
+      inst.volSeries.setData(data.volume);
     }
+    const ind = data.indicators || {};
+    Object.entries(inst.lineSeries || {}).forEach(([k, series]) => {
+      if (ind[k] && ind[k].length) {
+        series.setData(ind[k]);
+      }
+    });
+    applyOverlaysToInstance(inst, data);
+    const candles = data.candles || [];
+    if (inst.ohlcEl && candles.length) {
+      inst.ohlcEl.innerHTML = formatOhlcHtml(candles[candles.length - 1]);
+    }
+    updateTileHeader(inst.tile, data, inst.idx);
+  }
+
+  // ------------------------------------------------------------------ Batch & Single Fetchers
+  async function fetchSingleCandle(sym, tf) {
     const res = await fetch(`/api/candles?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}&limit=240`, {
       credentials: 'same-origin',
       cache: 'no-store',
     });
     const body = await res.json();
     if (!res.ok || !body.ok) throw new Error(body.error || `HTTP ${res.status}`);
-    cs.payloadCache[key] = { ts: Date.now(), data: body };
+    cs.payloadCache[`${sym}|${tf}`] = { ts: Date.now(), data: body };
     return body;
+  }
+
+  async function fetchBatchCandles(symbols, tf, force) {
+    const ttlMs = (AUTO_MS_BY_TF[tf] || 15000) - 2000;
+    const result = {};
+    const missing = [];
+    const now = Date.now();
+    symbols.forEach((sym) => {
+      const k = `${sym}|${tf}`;
+      if (!force && cs.payloadCache[k] && (now - cs.payloadCache[k].ts) < ttlMs) {
+        result[sym] = cs.payloadCache[k].data;
+      } else {
+        missing.push(sym);
+      }
+    });
+    if (!missing.length) return result;
+
+    // Single HTTP batch request for all missing symbols on this page
+    try {
+      const qs = encodeURIComponent(missing.join(','));
+      const res = await fetch(`/api/candles/batch?symbols=${qs}&tf=${encodeURIComponent(tf)}&limit=240`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const body = await res.json();
+      if (res.ok && body && body.ok && body.items) {
+        const tsNow = Date.now();
+        missing.forEach((sym) => {
+          const item = body.items[sym];
+          if (item && item.ok) {
+            cs.payloadCache[`${sym}|${tf}`] = { ts: tsNow, data: item };
+            result[sym] = item;
+          } else {
+            result[sym] = item || { ok: false, error: 'no_data', symbol: sym };
+          }
+        });
+        return result;
+      }
+    } catch (e) {
+      // Fall back to individual /api/candles calls below
+    }
+
+    const q = missing.slice();
+    const workers = Array.from({ length: Math.min(4, q.length) }, async () => {
+      while (q.length) {
+        const sym = q.shift();
+        try {
+          result[sym] = await fetchSingleCandle(sym, tf);
+        } catch (err) {
+          result[sym] = { ok: false, error: err.message || 'fetch_failed', symbol: sym };
+        }
+      }
+    });
+    await Promise.all(workers);
+    return result;
+  }
+
+  function updateSyncTimestamp() {
+    const el = document.getElementById('ch-auto-btn');
+    if (!el) return;
+    const sec = Math.round((AUTO_MS_BY_TF[cs.prefs.tf] || 15000) / 1000);
+    const tStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    el.innerHTML = `<i class="ch-ind-dot"></i>AUTO ${sec}s`;
+    el.title = cs.prefs.autoRefresh ? `Auto-refreshing candles & overlays every ${sec}s (last sync ${tStr})` : 'Auto-refresh paused (click to resume)';
+    el.classList.toggle('on', !!cs.prefs.autoRefresh);
+  }
+
+  async function refreshVisibleInPlace() {
+    const entries = Object.values(cs.tileMap);
+    if (!entries.length) return;
+    const myGen = cs.renderGen;
+    const tf = cs.prefs.tf;
+    const syms = Array.from(new Set(entries.map((e) => e.symbol)));
+    const batch = await fetchBatchCandles(syms, tf, true);
+    if (myGen !== cs.renderGen) return;
+    entries.forEach((inst) => {
+      const data = batch[inst.symbol];
+      if (data && data.ok && cs.tileMap[inst.idx] === inst) {
+        updateInstanceInPlace(inst, data);
+      }
+    });
+    updateSyncTimestamp();
   }
 
   async function renderGrid(forceFetch) {
@@ -309,10 +641,7 @@
     const spec = cs.maximizedSym ? GRIDS[0] : gridSpec(cs.prefs.grid);
     const symbols = getVisibleSymbols();
 
-    // Paging indicator
-    const pool = Array.isArray(cs.prefs.customSymbols) && cs.prefs.customSymbols.length
-      ? cs.prefs.customSymbols
-      : getPresetSymbols();
+    const pool = getActivePool();
     const totalPages = Math.max(1, Math.ceil(pool.length / gridSpec(cs.prefs.grid).count));
     const pageInfo = document.getElementById('ch-page-info');
     if (pageInfo) {
@@ -340,11 +669,13 @@
           </div>
         </div>
         <div class="ch-canvas-wrap" style="height:${spec.minH}px"><div class="ch-loading muted small">Loading ${escHtml(sym)} (${escHtml(cs.prefs.tf)})...</div></div>
+        <div class="ch-trade-popover"></div>
       </div>`).join('');
 
     gridEl.querySelectorAll('.ch-tile').forEach((tile) => {
       tile.addEventListener('click', (e) => {
-        if (e.target.closest('.ch-max-btn')) return;
+        if (e.target.closest('.ch-max-btn') || e.target.closest('.ch-closed-badge') || e.target.closest('.ch-trade-popover')) return;
+        document.querySelectorAll('.ch-trade-popover.open').forEach((p) => p.classList.remove('open'));
         cs.activeTile = Number(tile.dataset.idx);
         gridEl.querySelectorAll('.ch-tile').forEach((t) => t.classList.toggle('focused', Number(t.dataset.idx) === cs.activeTile));
       });
@@ -358,65 +689,42 @@
       });
     });
 
-    // Progressive concurrency pool (max 4 concurrent requests so 20 charts stay snappy)
-    const queue = symbols.map((sym, idx) => ({ sym, idx }));
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (queue.length) {
-        if (myGen !== cs.renderGen) return;
-        const job = queue.shift();
-        const tile = gridEl.querySelector(`.ch-tile[data-idx="${job.idx}"]`);
-        if (!tile) continue;
-        const wrap = tile.querySelector('.ch-canvas-wrap');
-        try {
-          const data = await fetchCandles(job.sym, cs.prefs.tf, !!forceFetch);
-          if (myGen !== cs.renderGen) return;
-          const sum = data.summary || {};
-          const chg = Number(sum.change_pct || 0);
-          tile.querySelector('.ch-px').textContent = `$${fmtNum(sum.last)}`;
-          tile.querySelector('.ch-px').classList.remove('muted');
-          const chgEl = tile.querySelector('.ch-chg');
-          chgEl.textContent = `${chg >= 0 ? '+' : ''}${fmtNum(chg)}%`;
-          chgEl.className = `num ch-chg small ${chg >= 0 ? 'green' : 'red'}`;
-          if (sum.rsi14 !== null && sum.rsi14 !== undefined) {
-            const rsiEl = tile.querySelector('.ch-rsi');
-            rsiEl.textContent = `RSI ${fmtNum(sum.rsi14, 0)}`;
-            rsiEl.className = `ch-rsi small ${sum.rsi14 >= 70 ? 'red' : (sum.rsi14 <= 30 ? 'green' : 'muted')}`;
-          }
-          tile.querySelector('.ch-sec').textContent = data.sector || '';
-          const botPill = tile.querySelector('.ch-bot-pill');
-          const mMode = cs.prefs.mode || 'all';
-          const fltLv = (data.bot_levels || []).filter((lv) => mMode === 'all' || lv.engine === mMode);
-          const fltMk = (data.bot_markers || []).filter((mk) => mMode === 'all' || !mk.engine || mk.engine === mMode);
-          if (fltLv.length > 0) {
-            const lv = fltLv[0];
-            const upnl = lv.unrealized_pnl != null ? ` ${lv.unrealized_pnl >= 0 ? '+' : '-'}$${fmtNum(Math.abs(lv.unrealized_pnl))}` : '';
-            botPill.innerHTML = `<span class="badge PASS">${escHtml(lv.engine === 'swing' ? 'SW' : 'DT')} OPEN${escHtml(upnl)}</span>`;
-          } else if (fltMk.length > 0) {
-            const engLbl = mMode === 'swing' ? 'SW' : (mMode === 'daytrade' ? 'DT' : 'bot');
-            botPill.innerHTML = `<span class="badge" style="color:var(--blue);border-color:rgba(108,140,255,.45)">${fltMk.length} ${engLbl} trade${fltMk.length > 1 ? 's' : ''}</span>`;
-          }
-          const inst = mountSingleChart(wrap, data, spec.minH);
-          if (inst) cs.instances.push(inst);
-        } catch (err) {
-          if (myGen !== cs.renderGen) return;
-          wrap.innerHTML = `<div class="ch-loading red small">Failed ${escHtml(job.sym)}: ${escHtml(err.message)}</div>`;
-        }
+    const batch = await fetchBatchCandles(symbols, cs.prefs.tf, !!forceFetch);
+    if (myGen !== cs.renderGen) return;
+
+    symbols.forEach((sym, idx) => {
+      const tile = gridEl.querySelector(`.ch-tile[data-idx="${idx}"]`);
+      if (!tile) return;
+      const wrap = tile.querySelector('.ch-canvas-wrap');
+      const data = batch[sym];
+      if (!data || !data.ok) {
+        const msg = (data && data.error) ? data.error : 'unavailable';
+        wrap.innerHTML = `<div class="ch-loading red small">Failed ${escHtml(sym)}: ${escHtml(msg)}</div>`;
+        return;
       }
+      updateTileHeader(tile, data, idx);
+      const inst = mountSingleChart(idx, tile, wrap, data, spec.minH);
+      if (inst) cs.tileMap[idx] = inst;
     });
-    await Promise.all(workers);
+
+    updateSyncTimestamp();
+    startAutoRefresh();
   }
 
   function renderShell(el) {
     const presets = (cs.wlData && cs.wlData.presets) || [];
     const cnt = (cs.wlData && cs.wlData.counts) || { total: 0, daytrade: 39, swing: 29 };
+    const isDaily = cs.prefs.tf === '1D';
+    const vw = window.innerWidth || 1440;
     const indDefs = [
-      ['ema9', 'EMA 9', '#38bdf8'],
-      ['ema20', 'EMA 20', '#f59e0b'],
-      ['sma50', 'SMA 50', '#a855f7'],
-      ['vwap', 'VWAP', '#ec4899'],
-      ['vol', 'VOL', '#8a8aa0'],
-      ['bot', 'BOT OVERLAY', '#3fd97f'],
+      ['ema9', 'EMA 9', '#38bdf8', false],
+      ['ema20', 'EMA 20', '#f59e0b', false],
+      ['sma50', 'SMA 50', '#a855f7', false],
+      ['vwap', 'VWAP', '#ec4899', isDaily],
+      ['vol', 'VOL', '#8a8aa0', false],
+      ['bot', 'BOT OVERLAY', '#6c8cff', false],
     ];
+    const autoSec = Math.round((AUTO_MS_BY_TF[cs.prefs.tf] || 15000) / 1000);
 
     el.innerHTML = `
       <div class="ch-toolbar card">
@@ -438,18 +746,26 @@
           </div>
           <span class="ch-sep"></span>
           <div class="ch-seg" id="ch-grid-seg">
-            ${GRIDS.map((g) => `<button data-grid="${g.id}" class="${cs.prefs.grid === g.id ? 'on' : ''}">${g.label}</button>`).join('')}
+            ${GRIDS.map((g) => {
+              const tooNarrow = vw < g.minViewportW;
+              return `<button data-grid="${g.id}" class="${cs.prefs.grid === g.id ? 'on' : ''} ${tooNarrow ? 'disabled' : ''}" ${tooNarrow ? `disabled title="Needs wider viewport (>= ${g.minViewportW}px)"` : ''}>${g.label}</button>`;
+            }).join('')}
           </div>
           <span class="ch-sep"></span>
           <div class="row" id="ch-ind-row" style="gap:4px">
-            ${indDefs.map(([k, lbl, col]) => `<button data-ind="${k}" class="ch-ind-btn ${cs.prefs.ind[k] ? 'on' : ''}" style="--ind-col:${col}"><i class="ch-ind-dot"></i>${lbl}</button>`).join('')}
+            ${indDefs.map(([k, lbl, col, isDisabled]) => {
+              const onCls = (!isDisabled && cs.prefs.ind[k]) ? 'on' : '';
+              const disAttr = isDisabled ? 'disabled title="VWAP is intraday only (1m–1h)"' : '';
+              return `<button data-ind="${k}" class="ch-ind-btn ${onCls} ${isDisabled ? 'disabled' : ''}" style="--ind-col:${col}" ${disAttr}><i class="ch-ind-dot"></i>${lbl}</button>`;
+            }).join('')}
           </div>
           <span class="spacer"></span>
           <div class="row" style="gap:4px">
+            <button id="ch-auto-btn" class="ch-ind-btn ${cs.prefs.autoRefresh ? 'on' : ''}" style="--ind-col:#3fd97f" title="Toggle silent in-place auto-refresh"><i class="ch-ind-dot"></i>AUTO ${autoSec}s</button>
             <button id="ch-prev-page" class="ch-tool-btn" title="Previous Page">&lsaquo;</button>
             <span id="ch-page-info" class="small muted num" style="min-width:44px;text-align:center">1/1</span>
             <button id="ch-next-page" class="ch-tool-btn" title="Next Page">&rsaquo;</button>
-            <button id="ch-refresh" class="ch-tool-btn" title="Refresh Candles">&#x21bb;</button>
+            <button id="ch-refresh" class="ch-tool-btn" title="Refresh Candles In-Place">&#x21bb;</button>
           </div>
         </div>
       </div>
@@ -467,7 +783,7 @@
             ).join('')}
           </div>
           <div class="ch-wl-list" id="ch-wl-list"></div>
-          <div class="hint" style="margin-top:6px">Click any ticker to load into the blue-highlighted chart tile. 100% local &amp; read-only.</div>
+          <div class="hint" style="margin-top:6px">Click ticker to load into blue-highlighted tile. Click <b>closed</b> badge for trade details. 100% read-only.</div>
         </aside>
         <div class="ch-grid" id="ch-grid"></div>
       </div>
@@ -500,7 +816,6 @@
       });
     });
 
-    // Wire toolbar events
     document.getElementById('ch-toggle-wl').addEventListener('click', () => {
       cs.prefs.sidebarOpen = !cs.prefs.sidebarOpen;
       savePrefs(cs.prefs);
@@ -524,13 +839,15 @@
       b.addEventListener('click', () => {
         cs.prefs.tf = b.dataset.tf;
         savePrefs(cs.prefs);
-        document.querySelectorAll('#ch-tf-seg button').forEach((x) => x.classList.toggle('on', x === b));
+        // Re-render shell so VWAP button disabled state & AUTO interval label update cleanly
+        renderShell(el);
         renderGrid(false);
       });
     });
 
     document.querySelectorAll('#ch-grid-seg button').forEach((b) => {
       b.addEventListener('click', () => {
+        if (b.disabled) return;
         cs.prefs.grid = b.dataset.grid;
         cs.prefs.page = 0;
         cs.maximizedSym = null;
@@ -544,6 +861,7 @@
 
     document.querySelectorAll('#ch-ind-row button').forEach((b) => {
       b.addEventListener('click', () => {
+        if (b.disabled) return;
         const k = b.dataset.ind;
         cs.prefs.ind[k] = !cs.prefs.ind[k];
         savePrefs(cs.prefs);
@@ -552,13 +870,24 @@
       });
     });
 
+    document.getElementById('ch-auto-btn').addEventListener('click', () => {
+      cs.prefs.autoRefresh = !cs.prefs.autoRefresh;
+      savePrefs(cs.prefs);
+      updateSyncTimestamp();
+      if (cs.prefs.autoRefresh) startAutoRefresh();
+      else stopAutoRefresh();
+    });
+
     document.getElementById('ch-prev-page').addEventListener('click', () => {
       if (cs.prefs.page > 0) { cs.prefs.page--; savePrefs(cs.prefs); renderGrid(false); renderWatchlistRows(); }
     });
     document.getElementById('ch-next-page').addEventListener('click', () => {
       cs.prefs.page++; savePrefs(cs.prefs); renderGrid(false); renderWatchlistRows();
     });
-    document.getElementById('ch-refresh').addEventListener('click', () => renderGrid(true));
+    document.getElementById('ch-refresh').addEventListener('click', () => {
+      if (Object.keys(cs.tileMap).length) refreshVisibleInPlace();
+      else renderGrid(true);
+    });
 
     const searchEl = document.getElementById('ch-wl-search');
     searchEl.addEventListener('input', (e) => {
@@ -602,13 +931,18 @@
     if (!cs.initialized || !document.getElementById('ch-grid')) {
       renderShell(el);
       cs.initialized = true;
+      await renderGrid(false);
+    } else if (silent && Object.keys(cs.tileMap).length) {
+      await refreshVisibleInPlace();
+    } else {
+      await renderGrid(false);
     }
-    await renderGrid(!!silent);
   }
 
   window.ChartsTerminal = {
     load: loadCharts,
     destroy: destroyCharts,
+    refreshInPlace: refreshVisibleInPlace,
     openSymbol: function (sym) {
       if (sym) {
         cs.maximizedSym = String(sym).toUpperCase();

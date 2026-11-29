@@ -70,18 +70,19 @@ flowchart LR
 ### 4. Read-Only Command Center Web App, Multi-Chart Terminal & Telegram Copilot
 - **Zero-Build Dark-Mode 7-Tab PWA** (`web_api.py`, `web/`): `RADAR`, `CHARTS`, `CHECK`, `POSITIONS`, `COACH`, `JOURNAL`, and `STATS` with live 5-second Server-Sent Events (SSE), live `TODAY P&L` & slot pills, `Why?` factor chips, hand-drawn HTML5 Canvas equity & calibration charts, CSV journal export, bilingual `EN + MM` toggle, and optional passcode login.
 - **Local US Equities Multi-Chart Pro Terminal (`#charts` — `chart_data.py`, `web/charts.js`)**:
-  - **Self-Hosted Zero-Subscription Engine**: Uses locally vendored Apache-2.0 **Lightweight Charts v4.2.3** (`web/vendor/lightweight-charts.standalone.production.js`, zero external CDN), supporting `1x1` up to `5x4 (20)` simultaneous charts, `⤢` Maximize/Restore, pagination, and local `localStorage` layout persistence.
+  - **Self-Hosted Zero-Subscription Engine**: Uses locally vendored Apache-2.0 **Lightweight Charts v4.2.3** (`web/vendor/lightweight-charts.standalone.production.js`, zero external CDN), supporting `1x1` up to `5x4 (20)` simultaneous charts, `⤢` Maximize/Restore, crosshair `O H L C` legend, pagination, and local `localStorage` layout persistence.
   - **1-Click `DAYTRADE | SWING | ALL` Mode Switch**:
-    - **`DAYTRADE` Mode**: Automatically loads `5m` candles, `EMA 9 + EMA 20 + VWAP + VOL`, the `DT (39)` watchlist, `Recent Daytrade Trades` preset, and Daytrade-only (`DT`) execution markers & live Entry/Stop/Target lines.
-    - **`SWING` Mode**: Automatically loads `1D` daily candles, `EMA 20 + SMA 50 + VOL` (`EMA 9`/`VWAP` auto-disabled), the `SW (29)` watchlist, `Recent Swing Trades` preset, and Swing-only (`SW`) graded trade overlays.
+    - **`DAYTRADE` Mode**: Automatically loads `5m` candles, `EMA 9 + EMA 20 + VWAP + VOL`, the `DT (39)` watchlist, `Recent Daytrade Trades` preset, `AUTO 15s` in-place refresh, and Daytrade-only (`DT`) execution overlays.
+    - **`SWING` Mode**: Automatically loads `1D` daily candles, `EMA 20 + SMA 50 + VOL` (`VWAP` auto-disabled on `1D`), the `SW (29)` watchlist, `Recent Swing Trades` preset, `AUTO 120s` in-place refresh, and Swing-only (`SW`) graded trade overlays with clickable **Closed Trades Popover** (`Date | Side | Entry → Exit | P&L | Plan/Exec Grade`).
     - **`ALL` Mode**: Displays all `43` auto-synced US Stocks & Macro trackers (`39` Daytrade + `29` Swing + `SOXX` + `^VIX`, zero crypto clutter) with both `DT` and `SW` overlays.
+  - **Hardened Data & Concurrency Pipeline**: Page-level `GET /api/candles/batch` via process-serialized `_YF_FETCH_LOCK` + `yf.download(..., threads=False)` (`yfinance>=1.2.2`), 429 retry/backoff with stale-cache fallback, single-flight miss deduplication, decoupled OHLCV (`15s–300s`) vs Bot-Overlay (`5s`) caches, full-history NY prior-close `1m change%`, strict `candle_epoch <= fill_epoch` floor-snapping, and zero-flicker in-place `setData()`/`setMarkers()` refresh.
   - **Read-Only Safety Invariant**: Verified via AST static guard in `tests/test_wave4_charts.py` — `chart_data.py` contains zero broker/order mutation calls and filters stale offline risk-store fallbacks so only verified live positions render as open chart levels.
 - **Telegram Copilot & Maintenance Scheduler** (`telegram_copilot.py`, `copilot_scheduler.py`): Auto-updating pinned status card, priority alert queue, read-only query commands (`/plan`, `/radar`, `/report`, `/check`, `/health`, `/help`), weekday post-close recaps, and Sunday weekly reviews + API contract checks.
 
 #### Multi-Chart Pro Terminal — `DAYTRADE` Mode (`5m` · `EMA 9 / EMA 20 / VWAP` · `DT`-Only Overlays)
 ![Daytrade 5m Multi-Chart Terminal](docs/assets/charts_daytrade.png)
 
-#### Multi-Chart Pro Terminal — `SWING` Mode (`1D` · `EMA 20 / SMA 50` · `SW`-Only Overlays)
+#### Multi-Chart Pro Terminal — `SWING` Mode (`1D` · `EMA 20 / SMA 50` · `SW`-Only Popover & Clean Markers)
 ![Swing 1D Multi-Chart Terminal](docs/assets/charts_swing.png)
 
 ---

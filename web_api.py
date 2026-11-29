@@ -233,6 +233,17 @@ async def candles(
     return _wrap(data, 200 if data.get("ok") else 400)
 
 
+@app.get("/api/candles/batch")
+async def candles_batch(
+    symbols: str = Query(..., min_length=1, max_length=260),
+    tf: str = Query("5m", min_length=2, max_length=4),
+    limit: int = Query(240, ge=30, le=600),
+):
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()]
+    data = await asyncio.to_thread(chart_data.get_candles_batch, sym_list, tf, limit, BASE_DIR)
+    return _wrap(data, 200 if data.get("requested", 0) > 0 else 400)
+
+
 @app.get("/api/positions")
 async def positions():
     def build():

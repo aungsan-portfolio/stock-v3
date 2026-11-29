@@ -126,6 +126,7 @@ body.charts-wide .hdr-row { max-width: 100%; }
 .ch-ind-btn .ch-ind-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ind-col, var(--blue)); opacity: .35; display: inline-block; }
 .ch-ind-btn.on { color: var(--text); border-color: var(--ind-col, var(--blue)); }
 .ch-ind-btn.on .ch-ind-dot { opacity: 1; }
+.ch-ind-btn.disabled, .ch-seg button.disabled { opacity: .35; cursor: not-allowed; pointer-events: auto; }
 
 .ch-workspace { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 10px; align-items: start; }
 .ch-workspace.wl-hidden { grid-template-columns: minmax(0, 1fr); }
@@ -141,14 +142,14 @@ body.charts-wide .hdr-row { max-width: 100%; }
 .ch-wl-row.in-grid { background: rgba(108, 140, 255, .15); }
 .ch-wl-sec { font-size: 10px; max-width: 82px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-tag { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }
-.ch-tag.tag-both { color: var(--green); border-color: rgba(63, 217, 127, .4); }
+.ch-tag.tag-both { color: #38bdf8; border-color: rgba(56, 189, 248, .45); }
 .ch-tag.tag-dt { color: var(--blue); border-color: rgba(108, 140, 255, .45); }
 .ch-tag.tag-sw { color: #c084fc; border-color: rgba(192, 132, 252, .45); }
 .ch-tag.tag-mac { color: var(--yellow); border-color: rgba(242, 201, 76, .45); }
 .ch-rot-dot { font-size: 9px; font-weight: 700; color: var(--amber); border: 1px solid rgba(242, 166, 60, .5); border-radius: 4px; padding: 0 3px; line-height: 1.3; }
 
 .ch-grid { display: grid; gap: 8px; }
-.ch-tile { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+.ch-tile { position: relative; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
 .ch-tile.focused { border-color: var(--blue); box-shadow: 0 0 0 1px rgba(108, 140, 255, .35); }
 .ch-tile-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; background: #12121f; border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap; }
 .ch-sym { font-size: 13px; letter-spacing: .02em; }
@@ -156,6 +157,17 @@ body.charts-wide .hdr-row { max-width: 100%; }
 .ch-canvas-wrap { position: relative; width: 100%; background: #0e0e18; overflow: hidden; }
 .ch-canvas-wrap canvas { width: auto; height: auto; }
 .ch-loading { display: flex; align-items: center; justify-content: center; height: 100%; padding: 12px; text-align: center; }
+.ch-ohlc-bar { position: absolute; top: 4px; left: 8px; z-index: 4; font-size: 11px; background: rgba(14, 14, 24, .78); padding: 2px 6px; border-radius: 5px; pointer-events: none; letter-spacing: .01em; }
+.ch-closed-badge { font-size: 11px; font-weight: 600; color: #93c5fd; background: rgba(56, 189, 248, .10); border: 1px solid rgba(56, 189, 248, .42); border-radius: 999px; padding: 1px 8px; min-height: 22px; cursor: pointer; }
+.ch-closed-badge:hover { background: rgba(56, 189, 248, .22); color: #e0f2fe; }
+.ch-trade-popover { display: none; position: absolute; top: 38px; right: 8px; z-index: 15; width: min(380px, calc(100% - 16px)); max-height: 240px; overflow-y: auto; background: #151526; border: 1px solid rgba(108, 140, 255, .45); border-radius: 8px; padding: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, .65); font-size: 11px; }
+.ch-trade-popover.open { display: block; }
+.ch-pop-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.ch-pop-close { background: transparent; border: none; color: var(--muted); font-size: 16px; line-height: 1; padding: 0 4px; min-height: 20px; cursor: pointer; }
+.ch-pop-close:hover { color: var(--text); }
+.ch-pop-tbl { width: 100%; border-collapse: collapse; font-size: 11px; }
+.ch-pop-tbl th, .ch-pop-tbl td { padding: 3px 4px; border-bottom: 1px solid rgba(37, 37, 56, .6); text-align: left; white-space: nowrap; }
+.ch-pop-tbl th { color: var(--muted); font-weight: 600; font-size: 10px; }
 
 @media (max-width: 900px) {
   .ch-workspace { grid-template-columns: minmax(0, 1fr); }
