@@ -185,6 +185,9 @@ class TestChartWatchlistsAndMath:
         assert dt_markers[0]["time"] == bar0_ep, "14:34:50 fill must floor-snap to 14:30 bar, never future 14:35"
         assert len(sw_markers) == 1
         assert sw_markers[0]["time"] == bar1_ep
+        in_win_dt = [tr for tr in res["bot_trades"] if tr["engine"] == "daytrade" and tr["in_window"]]
+        out_win_dt = [tr for tr in res["bot_trades"] if tr["engine"] == "daytrade" and not tr["in_window"]]
+        assert len(in_win_dt) == 1 and len(out_win_dt) == 1
 
     def test_get_candles_daily_omits_intraday_vwap_and_uses_date_strings(self):
         df = _synthetic_ohlcv(bars=70, freq="1D", start_px=180.0)
@@ -411,3 +414,171 @@ class TestCachingBatchAndReadOnlyGuard:
             elif isinstance(node, ast.Attribute):
                 refs.add(node.attr)
         assert not (refs & forbidden), f"Forbidden symbols in chart_data.py: {sorted(refs & forbidden)}"
+
+
+class TestChartsFrontendBehaviorViaNode:
+    def test_charts_js_same_bar_collapse_count_sync_and_inflight_refresh_race(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not available in PATH")
+
+        charts_js_path = (REPO_ROOT / "web" / "charts.js").as_posix()
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const code = fs.readFileSync(process.env.CHARTS_JS, 'utf8');
+const fetchCalls = [];
+let fetchImpl = async () => ({ ok: true, json: async () => ({ ok: true, items: {} }) });
+
+const fakeDoc = {
+  visibilityState: 'visible',
+  getElementById: () => null,
+  querySelectorAll: () => [],
+};
+const sandbox = {
+  window: { innerWidth: 1440 },
+  document: fakeDoc,
+  localStorage: { getItem: () => '{}', setItem: () => {} },
+  fetch: (...args) => { fetchCalls.push(args); return fetchImpl(...args); },
+  AbortController,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  Date,
+  Map,
+  Set,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  JSON,
+  Promise,
+  encodeURIComponent,
+  Error,
+  console,
+};
+vm.runInNewContext(code, sandbox, { filename: 'web/charts.js' });
+const api = sandbox.window.ChartsTerminal._internals;
+
+(async () => {
+  // 1. Same-bar NVDA marker collapse: 6 trades with two losses on 2026-11-10 -> 5 markers, 0 duplicate (time, position)
+  const nvdaMarkers = [
+    { time: '2026-09-14', engine: 'swing', position: 'aboveBar', color: '#3fd97f', shape: 'arrowDown', pnl: 15.78, short_text: 'SW +$15.78' },
+    { time: '2026-10-23', engine: 'swing', position: 'belowBar', color: '#ff5c6c', shape: 'arrowDown', pnl: -228.77, short_text: 'SW -$228.77' },
+    { time: '2026-11-06', engine: 'swing', position: 'belowBar', color: '#ff5c6c', shape: 'arrowDown', pnl: -152.76, short_text: 'SW -$152.76' },
+    { time: '2026-11-10', engine: 'swing', position: 'belowBar', color: '#ff5c6c', shape: 'arrowDown', pnl: -147.62, short_text: 'SW -$147.62' },
+    { time: '2026-11-10', engine: 'swing', position: 'belowBar', color: '#ff5c6c', shape: 'arrowDown', pnl: -133.30, short_text: 'SW -$133.30' },
+    { time: '2026-11-12', engine: 'swing', position: 'belowBar', color: '#ff5c6c', shape: 'arrowDown', pnl: -432.98, short_text: 'SW -$432.98' },
+  ];
+  const cleaned = api.buildCleanChartMarkers(nvdaMarkers);
+  assert.strictEqual(cleaned.length, 5, 'two same-bar belowBar markers must collapse into 1');
+  const slotKeys = cleaned.map((m) => `${m.time}|${m.position}`);
+  assert.strictEqual(new Set(slotKeys).size, cleaned.length, 'zero duplicate (time, position) markers allowed');
+  const nov10 = cleaned.find((m) => m.time === '2026-11-10');
+  assert.strictEqual(nov10.shape, 'circle');
+  assert.strictEqual(nov10.color, '#ff5c6c');
+  assert.strictEqual(nov10.text, 'x2');
+
+  // 2. Engine mode filtering isolation (DT mode excludes SW overlays)
+  api.state.prefs.mode = 'daytrade';
+  const flt = api.filterOverlayForMode({
+    bot_levels: [{ engine: 'daytrade', entry: 100 }, { engine: 'swing', entry: 200 }],
+    bot_markers: [{ engine: 'daytrade', time: 1 }, { engine: 'swing', time: 2 }],
+    bot_trades: [{ engine: 'daytrade', in_window: true }, { engine: 'swing', in_window: true }],
+  });
+  assert.strictEqual(flt.levels.length, 1);
+  assert.strictEqual(flt.markers.length, 1);
+  assert.strictEqual(flt.trades.length, 1);
+
+  // 3. Badge vs Popover exact count sync with in_window + out-of-window footer
+  const allTrades = [
+    ...Array.from({ length: 6 }, (_, i) => ({ engine: 'swing', et_date: `2026-11-0${i + 1}`, direction: 'LONG', entry_price: 100, exit_price: 101, pnl: 10, plan_grade: 'B', exec_grade: 'E1', in_window: true })),
+    ...Array.from({ length: 2 }, (_, i) => ({ engine: 'swing', et_date: `2025-01-0${i + 1}`, direction: 'LONG', entry_price: 90, exit_price: 95, pnl: 5, plan_grade: 'A', exec_grade: 'E1', in_window: false })),
+  ];
+  const winSel = api.selectWindowTrades(allTrades, []);
+  assert.strictEqual(winSel.count, 6);
+  assert.strictEqual(winSel.outOfWindow, 2);
+  const popHtml = api.buildClosedTradesPopoverHtml(winSel.list, 'SW', winSel.outOfWindow);
+  const tbodyRows = (popHtml.match(/<tr>/g) || []).length - 1; // subtract thead row
+  assert.strictEqual(tbodyRows, 6, 'popover row count must match badge count exactly');
+  assert.ok(popHtml.includes('+2 earlier closed trades outside visible window'));
+
+  // 4. In-flight auto-refresh race guard (skip overlapping auto ticks + manual supersedes slow request)
+  const appliedCloses = [];
+  const fakeTile = { querySelector: () => null };
+  api.state.prefs.tf = '5m';
+  api.state.prefs.ind.bot = false;
+  api.state.tileMap = {
+    0: {
+      idx: 0, symbol: 'ETN', tf: '5m', tile: fakeTile, ohlcEl: null, lastPayload: null,
+      candleSeries: { setData: (c) => appliedCloses.push(c[0].close), setMarkers: () => {}, removePriceLine: () => {} },
+      volSeries: null, lineSeries: {}, priceLines: [],
+    },
+  };
+
+  let resolveSlow;
+  let slowSignal = null;
+  fetchImpl = (url, opts) => {
+    if (fetchCalls.length === 1) {
+      slowSignal = opts && opts.signal;
+      return new Promise((resolve) => {
+        resolveSlow = () => resolve({
+          ok: true,
+          json: async () => ({
+            ok: true,
+            items: { ETN: { ok: true, symbol: 'ETN', tf: '5m', candles: [{ time: 1, open: 100, high: 100, low: 100, close: 100 }], summary: { last: 100, change_pct: 0 } } },
+          }),
+        });
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        ok: true,
+        items: { ETN: { ok: true, symbol: 'ETN', tf: '5m', candles: [{ time: 2, open: 105, high: 105, low: 105, close: 105 }], summary: { last: 105, change_pct: 5 } } },
+      }),
+    });
+  };
+
+  // Start slow auto-refresh #1
+  const pAuto1 = api.refreshVisibleInPlace(false);
+  assert.strictEqual(fetchCalls.length, 1);
+
+  // Overlapping auto tick #2 MUST be skipped while #1 is in flight
+  const auto2Applied = await api.refreshVisibleInPlace(false);
+  assert.strictEqual(auto2Applied, false, 'overlapping automatic refresh must be dropped');
+  assert.strictEqual(fetchCalls.length, 1, 'overlapping auto tick must not fire a second network call');
+
+  // Manual refresh #3 supersedes slow #1 (aborts signal + increments refreshSeq)
+  const manualApplied = await api.refreshVisibleInPlace(true);
+  assert.strictEqual(manualApplied, true);
+  assert.strictEqual(slowSignal && slowSignal.aborted, true, 'manual refresh must abort stale in-flight fetch');
+  assert.deepStrictEqual(appliedCloses, [105]);
+
+  // Even if slow #1 still resolves afterwards, monotonic refreshSeq MUST prevent backwards overwrite!
+  resolveSlow();
+  const auto1Applied = await pAuto1;
+  assert.strictEqual(auto1Applied, false, 'stale out-of-order response must be discarded');
+  assert.deepStrictEqual(appliedCloses, [105], 'stale close=100 must NEVER overwrite fresh close=105');
+
+  console.log('NODE_CHARTS_JS_TESTS_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", script],
+            env={**__import__("os").environ, "CHARTS_JS": charts_js_path},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Node charts.js behavioral test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        assert "NODE_CHARTS_JS_TESTS_OK" in proc.stdout
+

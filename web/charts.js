@@ -59,7 +59,9 @@
     searchQ: '',
     tileMap: {},         // idx -> { symbol, tf, tile, wrap, chart, candleSeries, volSeries, lineSeries, priceLines, ro, ohlcEl, lastPayload }
     payloadCache: {},    // key `${sym}|${tf}` -> { ts, data }
-    inflightBatch: null, // dedupe concurrent identical batch requests
+    inflightRefresh: null,
+    refreshAbort: null,
+    refreshSeq: 0,
     renderGen: 0,
     autoTimer: null,
     initialized: false,
@@ -94,8 +96,17 @@
       if (document.visibilityState !== 'visible') return;
       if (!isChartsTabActive()) return;
       if (!Object.keys(cs.tileMap).length) return;
-      refreshVisibleInPlace();
+      refreshVisibleInPlace(false);
     }, ms);
+  }
+
+  function abortInflightRefresh() {
+    cs.refreshSeq++;
+    if (cs.refreshAbort) {
+      try { cs.refreshAbort.abort(); } catch (e) { /* ignore */ }
+      cs.refreshAbort = null;
+    }
+    cs.inflightRefresh = null;
   }
 
   function destroyTile(idx) {
@@ -108,6 +119,7 @@
 
   function destroyCharts() {
     stopAutoRefresh();
+    abortInflightRefresh();
     Object.keys(cs.tileMap).forEach((k) => destroyTile(k));
     cs.tileMap = {};
   }
@@ -219,26 +231,48 @@
   }
 
   function buildCleanChartMarkers(rawMarkers) {
-    // Eliminate overlapping text walls (e.g. NVDA 6 SW closed):
-    // - If <= 1 marker: show compact `short_text` (`DT +$7.70`) on that marker.
-    // - If > 1 markers: collapse same-timestamp bars & keep arrows icon-only (`text: ''`)
-    //   except the single latest marker when it is not colliding on the exact same bar.
+    // Mathematically guarantee at most ONE marker per (time, position) slot:
+    // - Same-bar, same-side trades (e.g. 2 NVDA SW losses on 2026-11-10) collapse into ONE
+    //   single circle marker labeled `x2` colored by net P&L (zero overlapping arrows).
+    // - Distinct single-trade bars keep clean arrows, showing `short_text` ONLY on the single
+    //   latest marker when total collapsed markers <= 2 (zero overlapping text walls).
     if (!rawMarkers || !rawMarkers.length) return [];
-    const seenBar = new Map();
+    const groups = [];
+    const bySlot = new Map();
     rawMarkers.forEach((mk) => {
-      const k = String(mk.time);
-      seenBar.set(k, (seenBar.get(k) || 0) + 1);
+      const slotKey = `${String(mk.time)}|${mk.position || 'aboveBar'}`;
+      let grp = bySlot.get(slotKey);
+      if (!grp) {
+        grp = { time: mk.time, position: mk.position || 'aboveBar', items: [] };
+        bySlot.set(slotKey, grp);
+        groups.push(grp);
+      }
+      grp.items.push(mk);
     });
-    const lastIdx = rawMarkers.length - 1;
-    const lastKey = String(rawMarkers[lastIdx].time);
-    const showLastLabel = rawMarkers.length === 1 || (rawMarkers.length <= 2 && seenBar.get(lastKey) === 1);
-    return rawMarkers.map((mk, idx) => ({
-      time: mk.time,
-      position: mk.position,
-      color: mk.color,
-      shape: mk.shape,
-      text: (idx === lastIdx && showLastLabel) ? (mk.short_text || mk.text || '') : '',
-    }));
+
+    const totalGroups = groups.length;
+    const lastGrpIdx = totalGroups - 1;
+    return groups.map((grp, idx) => {
+      if (grp.items.length > 1) {
+        const netPnl = grp.items.reduce((acc, it) => acc + Number(it.pnl || 0), 0);
+        return {
+          time: grp.time,
+          position: grp.position,
+          color: netPnl >= 0 ? '#3fd97f' : '#ff5c6c',
+          shape: 'circle',
+          text: `x${grp.items.length}`,
+        };
+      }
+      const mk = grp.items[0];
+      const showLabel = (idx === lastGrpIdx) && (totalGroups <= 2);
+      return {
+        time: mk.time,
+        position: grp.position,
+        color: mk.color,
+        shape: mk.shape,
+        text: showLabel ? (mk.short_text || mk.text || '') : '',
+      };
+    });
   }
 
   function formatOhlcHtml(bar) {
@@ -250,9 +284,17 @@
       + `<span class="muted">C</span> <b class="${cls}">${fmtNum(bar.close)}</b>`;
   }
 
-  function buildClosedTradesPopoverHtml(trades, engineLabel) {
+  function selectWindowTrades(trades, markers) {
+    const hasFlag = (trades || []).some((t) => typeof t.in_window === 'boolean');
+    const inWindow = hasFlag ? trades.filter((t) => t.in_window) : (trades || []);
+    const outOfWindow = hasFlag ? (trades.length - inWindow.length) : 0;
+    const list = inWindow.length ? inWindow : ((markers || []).length ? markers : (trades || []));
+    return { list, count: list.length, outOfWindow };
+  }
+
+  function buildClosedTradesPopoverHtml(trades, engineLabel, outOfWindowCount) {
     if (!trades || !trades.length) return '';
-    const rows = trades.slice(0, 10).map((t) => {
+    const rows = trades.map((t) => {
       const win = Number(t.pnl || 0) >= 0;
       const sign = win ? '+' : '-';
       const dtLbl = t.et_date || String(t.ict_time || '').slice(0, 16);
@@ -267,6 +309,9 @@
         <td class="muted">P:${escHtml(t.plan_grade || '-')}/E:${escHtml(t.exec_grade || '-')}</td>
       </tr>`;
     }).join('');
+    const extraFoot = outOfWindowCount > 0
+      ? `<div class="muted" style="margin-top:5px;font-size:10px">+${outOfWindowCount} earlier closed trade${outOfWindowCount > 1 ? 's' : ''} outside visible window</div>`
+      : '';
     return `<div class="ch-pop-hdr">
         <span><b>${trades.length} ${escHtml(engineLabel)} closed</b> <span class="muted">(Plan / Exec Grade)</span></span>
         <button class="ch-pop-close" title="Close">&times;</button>
@@ -274,7 +319,7 @@
       <table class="ch-pop-tbl">
         <thead><tr><th>Date</th><th>Side</th><th>Entry &rarr; Exit</th><th>P&amp;L</th><th>Grade</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>`;
+      </table>${extraFoot}`;
   }
 
   function applyOverlaysToInstance(inst, data) {
@@ -354,11 +399,10 @@
       botPill.innerHTML = `${staleHtml}<span class="badge PASS">${escHtml(lv.engine === 'swing' ? 'SW' : 'DT')} OPEN${escHtml(upnl)}</span>`;
       if (popEl) { popEl.innerHTML = ''; popEl.classList.remove('open'); }
     } else if (markers.length > 0 || trades.length > 0) {
-      const listForPop = trades.length ? trades : markers;
-      const closedCnt = markers.length || trades.length;
-      botPill.innerHTML = `${staleHtml}<button type="button" class="ch-closed-badge" data-idx="${idx}" title="Click to inspect ${closedCnt} closed ${engLbl} trade(s)">${closedCnt} ${engLbl} closed</button>`;
+      const { list: listForPop, count: closedCnt, outOfWindow } = selectWindowTrades(trades, markers);
+      botPill.innerHTML = `${staleHtml}<button type="button" class="ch-closed-badge" data-idx="${idx}" title="Click to inspect ${closedCnt} closed ${engLbl} trade(s) in window">${closedCnt} ${engLbl} closed</button>`;
       if (popEl) {
-        popEl.innerHTML = buildClosedTradesPopoverHtml(listForPop, engLbl);
+        popEl.innerHTML = buildClosedTradesPopoverHtml(listForPop, engLbl, outOfWindow);
         const closeBtn = popEl.querySelector('.ch-pop-close');
         if (closeBtn) {
           closeBtn.addEventListener('click', (e) => {
@@ -540,18 +584,17 @@
   }
 
   // ------------------------------------------------------------------ Batch & Single Fetchers
-  async function fetchSingleCandle(sym, tf) {
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}&limit=240`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
+  async function fetchSingleCandle(sym, tf, signal) {
+    const opts = { credentials: 'same-origin', cache: 'no-store' };
+    if (signal) opts.signal = signal;
+    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}&limit=240`, opts);
     const body = await res.json();
     if (!res.ok || !body.ok) throw new Error(body.error || `HTTP ${res.status}`);
     cs.payloadCache[`${sym}|${tf}`] = { ts: Date.now(), data: body };
     return body;
   }
 
-  async function fetchBatchCandles(symbols, tf, force) {
+  async function fetchBatchCandles(symbols, tf, force, signal) {
     const ttlMs = (AUTO_MS_BY_TF[tf] || 15000) - 2000;
     const result = {};
     const missing = [];
@@ -569,10 +612,9 @@
     // Single HTTP batch request for all missing symbols on this page
     try {
       const qs = encodeURIComponent(missing.join(','));
-      const res = await fetch(`/api/candles/batch?symbols=${qs}&tf=${encodeURIComponent(tf)}&limit=240`, {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
+      const opts = { credentials: 'same-origin', cache: 'no-store' };
+      if (signal) opts.signal = signal;
+      const res = await fetch(`/api/candles/batch?symbols=${qs}&tf=${encodeURIComponent(tf)}&limit=240`, opts);
       const body = await res.json();
       if (res.ok && body && body.ok && body.items) {
         const tsNow = Date.now();
@@ -588,16 +630,19 @@
         return result;
       }
     } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
       // Fall back to individual /api/candles calls below
     }
 
     const q = missing.slice();
     const workers = Array.from({ length: Math.min(4, q.length) }, async () => {
       while (q.length) {
+        if (signal && signal.aborted) return;
         const sym = q.shift();
         try {
-          result[sym] = await fetchSingleCandle(sym, tf);
+          result[sym] = await fetchSingleCandle(sym, tf, signal);
         } catch (err) {
+          if (err && err.name === 'AbortError') throw err;
           result[sym] = { ok: false, error: err.message || 'fetch_failed', symbol: sym };
         }
       }
@@ -616,21 +661,49 @@
     el.classList.toggle('on', !!cs.prefs.autoRefresh);
   }
 
-  async function refreshVisibleInPlace() {
+  async function refreshVisibleInPlace(isManual) {
     const entries = Object.values(cs.tileMap);
-    if (!entries.length) return;
+    if (!entries.length) return false;
+    // Drop overlapping automatic timer ticks while a refresh is already in flight
+    if (!isManual && cs.inflightRefresh) return false;
+    // Manual refresh supersedes any slower in-flight request cleanly
+    if (isManual && cs.refreshAbort) {
+      try { cs.refreshAbort.abort(); } catch (e) { /* ignore */ }
+    }
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     const myGen = cs.renderGen;
+    const mySeq = ++cs.refreshSeq;
+    cs.refreshAbort = controller;
+
     const tf = cs.prefs.tf;
     const syms = Array.from(new Set(entries.map((e) => e.symbol)));
-    const batch = await fetchBatchCandles(syms, tf, true);
-    if (myGen !== cs.renderGen) return;
-    entries.forEach((inst) => {
-      const data = batch[inst.symbol];
-      if (data && data.ok && cs.tileMap[inst.idx] === inst) {
-        updateInstanceInPlace(inst, data);
+
+    const run = (async () => {
+      try {
+        const batch = await fetchBatchCandles(syms, tf, true, controller ? controller.signal : undefined);
+        // Monotonic guard: stale response can NEVER overwrite newer grid render or newer refresh
+        if (myGen !== cs.renderGen || mySeq !== cs.refreshSeq) return false;
+        entries.forEach((inst) => {
+          const data = batch[inst.symbol];
+          if (data && data.ok && cs.tileMap[inst.idx] === inst) {
+            updateInstanceInPlace(inst, data);
+          }
+        });
+        updateSyncTimestamp();
+        return true;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+        return false;
+      } finally {
+        if (cs.refreshSeq === mySeq) {
+          cs.inflightRefresh = null;
+          cs.refreshAbort = null;
+        }
       }
-    });
-    updateSyncTimestamp();
+    })();
+
+    cs.inflightRefresh = run;
+    return run;
   }
 
   async function renderGrid(forceFetch) {
@@ -885,7 +958,7 @@
       cs.prefs.page++; savePrefs(cs.prefs); renderGrid(false); renderWatchlistRows();
     });
     document.getElementById('ch-refresh').addEventListener('click', () => {
-      if (Object.keys(cs.tileMap).length) refreshVisibleInPlace();
+      if (Object.keys(cs.tileMap).length) refreshVisibleInPlace(true);
       else renderGrid(true);
     });
 
@@ -933,7 +1006,7 @@
       cs.initialized = true;
       await renderGrid(false);
     } else if (silent && Object.keys(cs.tileMap).length) {
-      await refreshVisibleInPlace();
+      await refreshVisibleInPlace(false);
     } else {
       await renderGrid(false);
     }
@@ -948,6 +1021,15 @@
         cs.maximizedSym = String(sym).toUpperCase();
       }
       if (typeof window.showTab === 'function') window.showTab('charts');
+    },
+    _internals: {
+      state: cs,
+      buildCleanChartMarkers,
+      filterOverlayForMode,
+      selectWindowTrades,
+      buildClosedTradesPopoverHtml,
+      refreshVisibleInPlace,
+      abortInflightRefresh,
     },
   };
 })();

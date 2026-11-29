@@ -1,5 +1,5 @@
 /* Network-first service worker for the static app shell. Never caches /api/* (no stale prices shown as live). */
-const CACHE = 'sep-v3-shell-3';
+const CACHE = 'sep-v3-shell-4';
 const SHELL = ['/', '/static/app.css', '/static/app.js', '/static/charts.js', '/static/vendor/lightweight-charts.standalone.production.js', '/manifest.json', '/static/icon-180.png'];
 
 self.addEventListener('install', (e) => {

@@ -553,6 +553,7 @@ def _collect_bot_overlay(
                 if str(t.symbol).upper() != symbol:
                     continue
                 pnl_val = round(float(t.pnl), 2)
+                snapped = _snap_time(t.timestamp, et_date_hint=getattr(t, "et_date", None))
                 recent_trades.append({
                     "engine": t.engine,
                     "ict_time": t.ict_time,
@@ -568,8 +569,9 @@ def _collect_bot_overlay(
                     "plan_grade": t.plan_grade,
                     "exec_grade": t.exec_grade,
                     "strategy": t.strategy,
+                    "in_window": snapped is not None,
+                    "snapped_time": snapped,
                 })
-                snapped = _snap_time(t.timestamp, et_date_hint=getattr(t, "et_date", None))
                 if snapped is not None:
                     win = pnl_val >= 0
                     sign_pnl = f"+${pnl_val:.2f}" if win else f"-${abs(pnl_val):.2f}"
@@ -594,7 +596,7 @@ def _collect_bot_overlay(
     else:
         markers.sort(key=lambda m: str(m["time"]))
     recent_trades.sort(key=lambda r: r.get("ict_time") or "", reverse=True)
-    result = (levels, markers[-40:], recent_trades[:15])
+    result = (levels, markers[-40:], recent_trades[:40])
 
     if use_cache:
         with _OVERLAY_CACHE_LOCK:
